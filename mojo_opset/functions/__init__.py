@@ -28,7 +28,7 @@ from .gemm import quant_gemm
 from .indexer import indexer
 from .indexer import lightning_indexer
 from .kv_cache import store_paged_kv_cache
-from .moe_token_unpermute import moe_token_unpermute
+from .moe_finalize_routing import moe_finalize_routing
 from .multimodal_rope_infer import multimodal_rope_infer
 from .normalization import group_rms_norm_infer
 from .normalization import layer_norm_infer
@@ -93,7 +93,7 @@ __all__ = [
     "layer_norm_quant",
     "lightning_indexer",
     "moe_dynamic_quant",
-    "moe_token_unpermute",
+    "moe_finalize_routing",
     "multimodal_rope_infer",
     "n_gram_decode",
     "n_gram_prefill",
