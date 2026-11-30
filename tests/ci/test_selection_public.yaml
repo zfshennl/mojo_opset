@@ -1563,6 +1563,49 @@ operators:
             - tests/performance/functions/test_quantization.py
           950/performance:
             - tests/performance/functions/test_quantization.py
+  moe_token_unpermute:
+    rules:
+      - paths:
+          - mojo_opset/functions/moe_token_unpermute.py
+          - mojo_opset/kernels/_npu_triton_utils.py
+          - mojo_opset/kernels/torch/moe_token_unpermute.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_moe_token_unpermute.py
+          910b/triton:
+            - tests/functions/test_moe_token_unpermute.py
+          950/performance:
+            - tests/performance/functions/test_moe_token_unpermute.py
+          950/triton:
+            - tests/functions/test_moe_token_unpermute.py
+      - paths:
+          - mojo_opset/kernels/npu_a2_triton/moe_token_unpermute.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_moe_token_unpermute.py
+          910b/triton:
+            - tests/functions/test_moe_token_unpermute.py
+      - paths:
+          - mojo_opset/kernels/npu_a5_triton/moe_token_unpermute.py
+        jobs:
+          950/performance:
+            - tests/performance/functions/test_moe_token_unpermute.py
+          950/triton:
+            - tests/functions/test_moe_token_unpermute.py
+      - paths:
+          - tests/functions/test_moe_token_unpermute.py
+        jobs:
+          910b/triton:
+            - tests/functions/test_moe_token_unpermute.py
+          950/triton:
+            - tests/functions/test_moe_token_unpermute.py
+      - paths:
+          - tests/performance/functions/test_moe_token_unpermute.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_moe_token_unpermute.py
+          950/performance:
+            - tests/performance/functions/test_moe_token_unpermute.py
   multimodal_rope_infer:
     rules:
       - paths:
