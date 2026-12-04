@@ -3,12 +3,20 @@
 # Adapted for Ascend NPU by the mojo_opset contributors.
 """Fused post-wkv Engram gate for A2: RMS/dot gate plus residual injection.
 
-Ported from vLLM-ascend ``vllm_ascend/ops/triton/engram_gate_a3.py``: the
-block32 inverse rotation stays a separate FP32 MatMul, and the chunked row
-reductions (Triton-Ascend LayerNorm pattern) bound the live Unified Buffer
-working set. The kernel fuses the RMS statistics, the qk dot gate and the
-residual value injection, keeping the unfused FP32 operation order (the
-residual FMA is not contracted).
+Ported from vLLM-ascend ``vllm_ascend/ops/triton/engram_gate_a3.py``
+(QuaRot-rotated checkpoints) and ``engram_gate.py`` (native), with three
+optimizations over the port (see the A5 twin for the full description):
+
+* **In-kernel block32 inverse rotation** via one ``tl.dot`` per chunk on
+  the cube pipe, replacing the wrapper cast + aclnn MatMul (QuaRot-standard
+  32x32 blocks only; other block sizes keep the wrapper MatMul path).
+* **Token-grouped tasks with value reuse**: phase two loads the value row
+  once per token and broadcasts it over the ``hc_mult`` branches.
+* **Per-chunk packed reductions** into (hc_mult,) accumulators, replacing
+  vLLM's persistent wide accumulator tiles and end-of-task tree reductions.
+
+The gate math keeps the unfused FP32 operation order (the residual FMA is
+not contracted).
 """
 
 from typing import Optional
@@ -20,13 +28,19 @@ import triton.language as tl
 from mojo_opset.kernels._npu_triton_utils import get_num_cores
 from mojo_opset.kernels._npu_triton_utils import libentry
 
-# A2 has a 192KB Unified Buffer. vLLM's A3 twin measured that whole-row
-# tiles overflow the buffer, so the gate statistics always stream the row
-# in 1024-element chunks (four live FP32 tiles cost 16KB; FP32 inputs stay
-# well inside the budget, so the cap is not dtype-keyed as on A5). One
-# (token, branch) row reduction per task matches vLLM's grid=(tokens,
-# branches) mapping.
-_ENGRAM_GATE_BLOCK = 1024
+# Per-chunk element budget (hc_mult * BD). A5 (248KB usable UB) measured
+# 4096/2048 elements for 2/4-byte inputs before "ub overflow"; A2 scales
+# by the 192/256 UB ratio and rounds down for margin, per the repo's
+# hc_collapse calibration policy (not measured on hardware).
+_ENGRAM_GATE_BLOCK = {2: 2048, 4: 1024}
+
+# The QuaRot-standard rotation block that takes the in-kernel dot path.
+_ENGRAM_GATE_DOT_BLOCK = 32
+
+# Token-count floor for the in-kernel rotation (950PR-measured crossover;
+# see the A5 twin). Below the floor the operator keeps vLLM's cast +
+# MatMul behavior.
+_ENGRAM_GATE_FUSE_ROTATION_MIN_TOKENS = 512
 
 
 def _inverse_rotation(hidden: torch.Tensor, rotation: torch.Tensor) -> torch.Tensor:
@@ -34,88 +48,130 @@ def _inverse_rotation(hidden: torch.Tensor, rotation: torch.Tensor) -> torch.Ten
     return (hidden.float().unflatten(-1, (-1, rotation.shape[0])) @ rotation.float().T).flatten(-2)
 
 
+def _next_pow2(value: int) -> int:
+    return 1 << max(0, (value - 1).bit_length())
+
+
 @libentry()
 @triton.jit
 def _engram_gate_kernel(
     hidden_ptr,
-    original_ptr,
+    gate_src_ptr,
     kv_ptr,
     q_ptr,
     k_ptr,
     mask_ptr,
+    rot_ptr,
     out_ptr,
     hidden_stride_t,
     hidden_stride_h,
-    original_stride_t,
-    original_stride_h,
+    gate_src_stride_t,
+    gate_src_stride_h,
     kv_stride_t,
     q_stride_h,
     q_stride_d,
     k_stride_h,
     k_stride_d,
     mask_stride,
-    num_tasks,
+    num_tokens,
     EPS: tl.constexpr,
     DIM: tl.constexpr,
     HC: tl.constexpr,
-    BLOCK: tl.constexpr,
+    HC_P2: tl.constexpr,
+    ROTATE: tl.constexpr,
+    RBLK: tl.constexpr,
+    BD: tl.constexpr,
+    BPB: tl.constexpr,
+    M: tl.constexpr,
 ):
     """out[t, m, d] = hidden[t, m, d] + gate[t, m] * value[t, d].
 
-    Task ``task_id = t * HC + m`` owns one row reduction. Phase one
-    accumulates the FP32 gate statistics over row chunks; phase two
-    re-reads the residual row and writes the gated value injection.
+    One task owns one token's full ``hc_mult`` row group. Phase one walks
+    (HC, BD) chunks; the gate input is the hidden row itself (rotated
+    in-kernel through the flat (M, 32) block view when ROTATE) or the
+    precomputed inverse-rotated original. Statistics reduce per chunk into
+    (HC,) accumulators. Phase two re-reads the residual rows and injects
+    the value row, loaded once per token and broadcast over the branches.
     """
+    # r_tile: dot(h_flat, r_tile) == per-block h @ R^T, exactly, in FP32
+    # (verified against the torch reference on this build).
+    if ROTATE:
+        ri = tl.arange(0, RBLK)
+        rj = tl.arange(0, RBLK)
+        r_tile = tl.load(rot_ptr + ri[:, None] * RBLK + rj[None, :]).to(tl.float32)
+
     pid = tl.program_id(axis=0)
     grid_size = tl.num_programs(axis=0)
-    tasks_per_core = (num_tasks + grid_size - 1) // grid_size
+    tasks_per_core = (num_tokens + grid_size - 1) // grid_size
     task_start = pid * tasks_per_core
-    task_end = tl.minimum(task_start + tasks_per_core, num_tasks)
+    task_end = tl.minimum(task_start + tasks_per_core, num_tokens)
 
-    cols = tl.arange(0, BLOCK)
+    rows = tl.arange(0, HC_P2)
+    row_ok = rows < HC
+    cols = tl.arange(0, BD)
 
     for task_id in range(task_start, task_end):
-        token = (task_id // HC).to(tl.int64)
-        branch = task_id % HC
+        token = task_id.to(tl.int64)
 
         # Phase one: RMS statistics and the qk dot product in FP32.
-        squares_h = tl.zeros((BLOCK,), tl.float32)
-        squares_k = tl.zeros((BLOCK,), tl.float32)
-        products = tl.zeros((BLOCK,), tl.float32)
-        for offset in range(0, DIM, BLOCK):
+        acc_h = tl.zeros((HC_P2,), tl.float32)
+        acc_k = tl.zeros((HC_P2,), tl.float32)
+        acc_p = tl.zeros((HC_P2,), tl.float32)
+        for offset in range(0, DIM, BD):
             col = offset + cols
-            valid = col < DIM
-            gate_hidden = tl.load(
-                original_ptr + token * original_stride_t + branch * original_stride_h + col,
-                valid,
+            col_ok = col < DIM
+            tile_ok = row_ok[:, None] & col_ok[None, :]
+            h = tl.load(
+                gate_src_ptr + token * gate_src_stride_t + rows[:, None] * gate_src_stride_h + col[None, :],
+                tile_ok,
                 0,
             ).to(tl.float32)
-            key = tl.load(kv_ptr + token * kv_stride_t + branch * DIM + col, valid, 0).to(tl.float32)
-            qw = tl.load(q_ptr + branch * q_stride_h + col * q_stride_d, valid, 0).to(tl.float32)
-            kw = tl.load(k_ptr + branch * k_stride_h + col * k_stride_d, valid, 0).to(tl.float32)
+            if ROTATE:
+                # Flat block view (same linear order), dot, view back.
+                h = tl.reshape(tl.dot(tl.reshape(h, (M, RBLK)), r_tile), (HC_P2, BD))
+            key = tl.load(
+                kv_ptr + token * kv_stride_t + rows[:, None] * DIM + col[None, :],
+                tile_ok,
+                0,
+            ).to(tl.float32)
+            qw = tl.load(
+                q_ptr + rows[:, None] * q_stride_h + col[None, :] * q_stride_d,
+                tile_ok,
+                0,
+            ).to(tl.float32)
+            kw = tl.load(
+                k_ptr + rows[:, None] * k_stride_h + col[None, :] * k_stride_d,
+                tile_ok,
+                0,
+            ).to(tl.float32)
             # Match the unfused FP32 operation order; do not contract the residual FMA.
-            squares_h += gate_hidden * gate_hidden
-            squares_k += key * key
-            products += (gate_hidden * (qw * kw)) * key
-        rstd = tl.rsqrt(tl.sum(squares_h, 0) / DIM + EPS)
-        rstd *= tl.rsqrt(tl.sum(squares_k, 0) / DIM + EPS)
-        dot = tl.sum(products, 0) * rstd * (DIM**-0.5)
+            acc_h += tl.sum(h * h, 1)
+            acc_k += tl.sum(key * key, 1)
+            acc_p += tl.sum((h * (qw * kw)) * key, 1)
+
+        rstd = tl.rsqrt(acc_h / DIM + EPS)
+        rstd *= tl.rsqrt(acc_k / DIM + EPS)
+        dot = acc_p * rstd * (DIM**-0.5)
         magnitude = tl.sqrt(tl.maximum(tl.abs(dot), 1e-6))
         negative = (dot.to(tl.int32, bitcast=True) & -2147483648) != 0
         gate = tl.sigmoid(tl.where(negative, -magnitude, magnitude))
         gate = tl.where(tl.load(mask_ptr + token * mask_stride) != 0, gate, 0.0)
 
-        # Phase two: inject the gated value into the residual stream.
-        for offset in range(0, DIM, BLOCK):
+        # Phase two: inject the gated value; the value row loads once.
+        for offset in range(0, DIM, BD):
             col = offset + cols
-            valid = col < DIM
+            col_ok = col < DIM
+            value = tl.load(kv_ptr + token * kv_stride_t + HC * DIM + col, col_ok, 0).to(tl.float32)
             residual = tl.load(
-                hidden_ptr + token * hidden_stride_t + branch * hidden_stride_h + col,
-                valid,
+                hidden_ptr + token * hidden_stride_t + rows[:, None] * hidden_stride_h + col[None, :],
+                row_ok[:, None] & col_ok[None, :],
                 0,
             ).to(tl.float32)
-            value = tl.load(kv_ptr + token * kv_stride_t + HC * DIM + col, valid, 0).to(tl.float32)
-            tl.store(out_ptr + (token * HC + branch) * DIM + col, residual + gate * value, valid)
+            tl.store(
+                out_ptr + token * HC * DIM + rows[:, None] * DIM + col[None, :],
+                residual + gate[:, None] * value[None, :],
+                row_ok[:, None] & col_ok[None, :],
+            )
 
 
 def fused_engram_gate_impl(
@@ -132,37 +188,59 @@ def fused_engram_gate_impl(
     # carry full strides. Strided token rows stay supported, as in vLLM.
     if hidden.stride(-1) != 1 or kv.stride(-1) != 1:
         raise ValueError("fused_engram_gate requires unit-stride hidden and kv channels")
-    original = _inverse_rotation(hidden, rotation) if rotation is not None else hidden
+
+    hc_p2 = _next_pow2(hc_mult)
+    rotate_in_kernel = (
+        rotation is not None
+        and rotation.shape[0] == _ENGRAM_GATE_DOT_BLOCK
+        and num_tokens >= _ENGRAM_GATE_FUSE_ROTATION_MIN_TOKENS
+    )
+    if rotation is None or rotate_in_kernel:
+        gate_src = hidden
+    else:
+        # Non-32 rotation blocks keep vLLM's wrapper MatMul path.
+        gate_src = _inverse_rotation(hidden, rotation)
 
     out = torch.empty(num_tokens, hc_mult, hidden_size, dtype=hidden.dtype, device=hidden.device)
-    num_tasks = num_tokens * hc_mult
-    if num_tasks == 0:
+    if num_tokens == 0:
         return out
 
-    grid = (min(get_num_cores("vector"), num_tasks),)
+    block = min(_ENGRAM_GATE_BLOCK[hidden.element_size()], _next_pow2(hidden_size))
+    chunk = max(32, min(block // hc_p2, _next_pow2(hidden_size)))
+    if rotate_in_kernel:
+        # tl.dot needs M = HC_P2 * BPB >= 16.
+        chunk = max(chunk, 32 * _next_pow2(max(1, -(-16 // hc_p2))))
+
+    grid = (min(get_num_cores("vector"), num_tokens),)
     _engram_gate_kernel[grid](
         hidden,
-        original,
+        gate_src,
         kv,
         q_weight,
         k_weight,
         token_mask,
+        rotation if rotation is not None else hidden,
         out,
         hidden.stride(0),
         hidden.stride(1),
-        original.stride(0),
-        original.stride(1),
+        gate_src.stride(0),
+        gate_src.stride(1),
         kv.stride(0),
         q_weight.stride(0),
         q_weight.stride(1),
         k_weight.stride(0),
         k_weight.stride(1),
         token_mask.stride(0),
-        num_tasks,
+        num_tokens,
         EPS=eps,
         DIM=hidden_size,
         HC=hc_mult,
-        BLOCK=min(_ENGRAM_GATE_BLOCK, triton.next_power_of_2(hidden_size)),
+        HC_P2=hc_p2,
+        ROTATE=rotate_in_kernel,
+        RBLK=_ENGRAM_GATE_DOT_BLOCK,
+        BD=chunk,
+        BPB=chunk // 32,
+        M=hc_p2 * (chunk // 32),
         num_warps=4,
         enable_fp_fusion=False,
     )
