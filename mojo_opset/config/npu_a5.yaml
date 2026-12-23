@@ -57,6 +57,7 @@ npu.a5:
   situ_and_mul: triton
   static_quant: triton
   gmm_swiglu_quant: triton
+  gmm_swiglu_quant_down: triton
   store_lowrank: triton
   store_paged_kv_cache: triton
   swa: triton

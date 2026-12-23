@@ -72,6 +72,7 @@ OPS = {
     "native_swa_infer": "attention",
     "rope": "rope",
     "gmm_swiglu_quant": "gmm_swiglu_quant",
+    "gmm_swiglu_quant_down": "gmm_swiglu_quant",
 }
 
 

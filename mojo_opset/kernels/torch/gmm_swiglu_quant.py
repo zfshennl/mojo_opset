@@ -56,6 +56,46 @@ def mxfp8_quantize_weight(values: torch.Tensor):
     return data.t().contiguous(), scales.contiguous()
 
 
+def gmm2_fwd(
+    x: torch.Tensor,
+    x_scale: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    group_list: torch.Tensor,
+) -> torch.Tensor:
+    """MXFP8 grouped matmul reference with BF16 output (the second FFN GMM).
+
+    ``x [M, K]`` and ``weight [E, K, N]`` are E4M3FN with row-major / N-major
+    E8M0 scales; rows ``[group_list[g-1], group_list[g])`` use ``weight[g]``.
+    The returned tensor is BF16 ``[M, N]``.
+    """
+    k = x.shape[-1]
+    rows = x.numel() // k
+    e = weight.shape[0]
+    n = weight.shape[-1]
+    k_blocks = -(-k // 32)
+    ends = group_list.cpu().tolist()
+
+    x2 = x.reshape(rows, k).to(torch.float32)
+    xs = e8m0_to_scale(x_scale.reshape(rows, k_blocks))
+    ws_all = e8m0_to_scale(weight_scale.reshape(e, n, k_blocks))
+    outs = []
+    start = 0
+    for g in range(e):
+        end = int(ends[g])
+        if end > start:
+            w2 = weight[g].reshape(k, n).to(torch.float32)
+            ws = ws_all[g].t()
+            c = (x2[start:end] * xs[start:end].repeat_interleave(_MX_GROUP, dim=1)[:, :k]) @ (
+                w2 * ws.repeat_interleave(_MX_GROUP, dim=0)[:k, :]
+            )
+            outs.append(c.to(torch.bfloat16))
+        start = end
+    if not outs:
+        return x.new_empty((0, n), dtype=torch.bfloat16)
+    return torch.cat(outs, dim=0)
+
+
 def gmm_swiglu_quant_fwd(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -105,3 +145,20 @@ def gmm_swiglu_quant_fwd(
         return (x.new_empty((0, inter), dtype=torch.float8_e4m3fn),
                 x.new_zeros((0, -(-inter // 32)), dtype=torch.uint8))
     return torch.cat(ys, dim=0), torch.cat(y_scales, dim=0)
+
+
+def gmm_swiglu_quant_down_fwd(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    x_scale: torch.Tensor,
+    group_list: torch.Tensor,
+    down_weight: torch.Tensor,
+    down_weight_scale: torch.Tensor,
+    swiglu_limit: float = 0.0,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Reference fused GMM + SwiGLU + MX quant + down-projection GMM."""
+    y, y_scale = gmm_swiglu_quant_fwd(
+        x, weight, weight_scale, x_scale, group_list, swiglu_limit)
+    out = gmm2_fwd(y, y_scale, down_weight, down_weight_scale, group_list)
+    return out, y, y_scale

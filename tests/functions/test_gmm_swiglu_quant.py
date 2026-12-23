@@ -14,6 +14,18 @@ from tests._checks import assert_dual_close
 from tests._checks import assert_repeatable
 from tests._compile import compile_fullgraph
 
+# DeepSeek V4.1 / glm-5.3 fused down-projection scenarios. The final GMM is
+# fused into the same launch and keeps the BF16 output contract.
+GMM_SWIGLU_QUANT_DOWN_CASES = [
+    pytest.param(0, 512, 320, None, 0.0, id="empty"),
+    pytest.param(7, 512, 320, None, 10.0, id="tail-rows"),
+    pytest.param(17, 512, 48, None, 10.0, id="odd-inter-padding"),
+    pytest.param(37, 1024, 768, None, 0.0, id="odd-rows"),
+    pytest.param(8, 96, 32, [1, 1, 0, 2, 4], 10.0, id="sparse-decode-empty-groups"),
+    pytest.param(40, 512, 320, [0, 7, 13, 20], 10.0, id="ragged-grouped"),
+    pytest.param(8192, 256, 128, None, 10.0, id="multi-batch-dense"),
+]
+
 # Model scenarios (glm-5.3 / glm-5.3-flash lineage): dense MLP and shared
 # experts are E=1; routed experts use moe_intermediate 2048 / top-k 8 with E
 # scaled down for test memory. The 4th entry is the per-expert row list
@@ -82,6 +94,19 @@ def _gmm_grouped_inputs(group_rows, hidden, intermediate, device):
     group_list = torch.tensor([sum(group_rows[: i + 1]) for i in range(len(group_rows))],
                               dtype=torch.int64, device=device)
     return x, weight.view(len(group_rows), hidden, n), weight_scale, x_scale, group_list
+
+
+def _gmm_down_inputs(inputs):
+    """Append MXFP8 down-projection weights to a 5-tuple GMM1 input."""
+    x, weight, weight_scale, x_scale, group_list = inputs
+    e = weight.shape[0]
+    hidden = x.shape[-1]
+    inter = weight.shape[2] // 2
+    data, scales = mxfp8_quantize(
+        torch.randn(e, hidden, inter, device=x.device) * WEIGHT_STD)
+    down_weight = data.transpose(1, 2).contiguous()
+    down_weight_scale = scales.contiguous()
+    return (*inputs, down_weight, down_weight_scale)
 
 
 def _decode_e8m0(scale_bytes):
@@ -178,6 +203,32 @@ def _assert_codewords_lsb(y, y_scale, b_y, b_y_scale):
     )
 
 
+def _golden_gmm2_fp64(y, y_scale, down_weight, down_weight_scale, group_list):
+    """CPU FP64 dequantized down GMM over the quantized intermediate."""
+    rows, k = y.shape
+    inter = k
+    hidden = down_weight.shape[2]
+    blocks = (inter + 31) // 32
+    scale = _decode_e8m0(y_scale.reshape(rows, blocks)).to(torch.float64)
+    xd = y.to(torch.float64) * scale.repeat_interleave(32, dim=1)[:, :inter]
+    w_blocks = (inter + 31) // 32
+    w_scale = _decode_e8m0(
+        down_weight_scale.reshape(down_weight.shape[0], hidden, w_blocks)
+    ).to(torch.float64)
+    ends = group_list.tolist()
+    parts = []
+    start = 0
+    for g, end in enumerate(ends):
+        if end > start:
+            w = down_weight[g].reshape(inter, hidden).to(torch.float64)
+            ws = w_scale[g].t().repeat_interleave(32, dim=0)[:inter, :]
+            parts.append(xd[start:end] @ (w * ws))
+        start = end
+    if not parts:
+        return torch.empty((0, hidden), dtype=torch.float64)
+    return torch.cat(parts, dim=0)
+
+
 def _assert_dual_reference(y, y_scale, b_y, b_y_scale, g_s, g_scale):
     """Tier 1 dual-reference contract per the operator accuracy standard.
 
@@ -226,6 +277,113 @@ def test_gmm_swiglu_quant_accuracy(accuracy_backend, tokens, hidden, intermediat
     b_y, b_y_scale = functions.gmm_swiglu_quant(*cpu_inputs, swiglu_limit=limit, implementation="torch")
     g_s, g_scale = _golden_silu_half(cpu_inputs, limit)
     _assert_dual_reference(y, y_scale, b_y, b_y_scale, g_s, g_scale)
+
+
+@pytest.mark.api("functions.gmm_swiglu_quant", ops=["gmm_swiglu_quant", "gmm_swiglu_quant_down"])
+@pytest.mark.parametrize("tokens,hidden,intermediate,groups,limit", GMM_SWIGLU_QUANT_DOWN_CASES)
+@pytest.mark.accuracy
+def test_gmm_swiglu_quant_down_accuracy(
+    accuracy_backend, tokens, hidden, intermediate, groups, limit
+):
+    """Fused GMM1+SwiGLU+MX quant+down GMM2 under the Tier 1 contract."""
+    implementation, target, device = accuracy_backend
+    _require_fp8(target)
+    torch.manual_seed(0)
+    if groups is None:
+        base = _gmm_inputs(tokens, hidden, intermediate, device)
+    else:
+        base = _gmm_grouped_inputs(groups, hidden, intermediate, device)
+    inputs = _gmm_down_inputs(base)
+    out, y, y_scale = functions.gmm_swiglu_quant(
+        *inputs[:5],
+        down_weight=inputs[5],
+        down_weight_scale=inputs[6],
+        swiglu_limit=limit,
+        return_intermediate=True,
+        implementation=implementation,
+    )
+    assert out.dtype is torch.bfloat16 and out.shape == (tokens, hidden)
+    assert y.dtype is torch.float8_e4m3fn and y.shape == (tokens, intermediate)
+    assert y_scale.dtype is torch.uint8 and y_scale.shape == (
+        tokens, (intermediate + 31) // 32,
+    )
+
+    cpu_inputs = tuple(t.cpu() for t in inputs)
+    b_out, b_y, b_y_scale = functions.gmm_swiglu_quant(
+        *cpu_inputs[:5],
+        down_weight=cpu_inputs[5],
+        down_weight_scale=cpu_inputs[6],
+        swiglu_limit=limit,
+        return_intermediate=True,
+        implementation="torch",
+    )
+    g_s, g_scale = _golden_silu_half(cpu_inputs[:5], limit)
+    _assert_dual_reference(y, y_scale, b_y, b_y_scale, g_s, g_scale)
+    g_out = _golden_gmm2_fp64(
+        b_y, b_y_scale, cpu_inputs[5], cpu_inputs[6], cpu_inputs[4])
+    assert_dual_close(out, b_out, g_out, torch.bfloat16, allow_fp32_golden=True)
+
+
+@pytest.mark.api("functions.gmm_swiglu_quant", ops=["gmm_swiglu_quant", "gmm_swiglu_quant_down"])
+@pytest.mark.bitwise
+def test_gmm_swiglu_quant_down_bitwise(accuracy_backend):
+    implementation, target, device = accuracy_backend
+    _require_fp8(target)
+    inputs = _gmm_down_inputs(_gmm_inputs(128, 512, 320, device))
+    call = partial(
+        functions.gmm_swiglu_quant,
+        down_weight=inputs[5],
+        down_weight_scale=inputs[6],
+        swiglu_limit=10.0,
+        return_intermediate=True,
+        implementation=implementation,
+    )
+    assert_repeatable(call, inputs[:5], backward=False)
+
+
+@pytest.mark.api("functions.gmm_swiglu_quant", ops=["gmm_swiglu_quant", "gmm_swiglu_quant_down"])
+def test_gmm_swiglu_quant_down_fake_metadata(accuracy_backend):
+    implementation, target, device = accuracy_backend
+    _require_fp8(target)
+    if implementation not in (None, "triton") or not target.startswith("npu.a5"):
+        pytest.skip("NPU A5 Triton fake metadata")
+    preload("gmm_swiglu_quant_down", implementation="triton", target=target)
+    ops = getattr(torch.ops, f"mojo_npu_triton_{target.split('.')[1]}")
+    inputs = _gmm_down_inputs(_gmm_inputs(14, 32, 16, device))
+    torch.library.opcheck(
+        ops.gmm_swiglu_quant_down_fwd.default, (*inputs, 10.0),
+        test_utils=("test_faketensor",))
+
+
+@pytest.mark.api("functions.gmm_swiglu_quant", ops=["gmm_swiglu_quant", "gmm_swiglu_quant_down"])
+def test_gmm_swiglu_quant_down_contracts(accuracy_backend):
+    implementation, target, device = accuracy_backend
+    _require_fp8(target)
+    x, weight, weight_scale, x_scale, group_list = _gmm_inputs(5, 64, 32, device)
+    down_data, down_scales = mxfp8_quantize(
+        torch.randn(1, 64, 32, device=device) * WEIGHT_STD)
+    down_weight = down_data.transpose(1, 2).contiguous()
+    down_weight_scale = down_scales.contiguous()
+    with pytest.raises(ValueError):  # both down tensors required together
+        functions.gmm_swiglu_quant(
+            x, weight, weight_scale, x_scale, group_list,
+            down_weight=down_weight, implementation=implementation)
+    with pytest.raises(ValueError):  # return_intermediate is fused-only
+        functions.gmm_swiglu_quant(
+            x, weight, weight_scale, x_scale, group_list,
+            return_intermediate=True, implementation=implementation)
+    with pytest.raises(ValueError):  # down weight shape must match [E, I, H]
+        functions.gmm_swiglu_quant(
+            x, weight, weight_scale, x_scale, group_list,
+            down_weight=down_weight[:, :16, :].contiguous(),
+            down_weight_scale=down_weight_scale,
+            implementation=implementation)
+    with pytest.raises(ValueError):  # down scale dtype must be e8m0 bytes
+        functions.gmm_swiglu_quant(
+            x, weight, weight_scale, x_scale, group_list,
+            down_weight=down_weight,
+            down_weight_scale=down_weight_scale.float(),
+            implementation=implementation)
 
 
 @pytest.mark.api("functions.gmm_swiglu_quant", ops=["gmm_swiglu_quant"])

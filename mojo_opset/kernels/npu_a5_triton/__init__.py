@@ -58,6 +58,7 @@ OPS = {
     "rope": "rope",
     "fill_short_context_topk": "fill_short_context_topk",
     "gmm_swiglu_quant": "gmm_swiglu_quant",
+    "gmm_swiglu_quant_down": "gmm_swiglu_quant",
 }
 
 # Add only differences once specialized wrappers exist, for example:

@@ -72,3 +72,73 @@ def test_gmm_swiglu_quant(benchmark, perf_environment, rows, hidden, intermediat
         phase="forward",
         swiglu_limit=limit,
     )
+
+
+# DeepSeek V4.1 fused two-stage workloads: GMM1+SwiGLU+MX quant plus the
+# down-projection GMM2 in one launch. hidden=5120, intermediate=2304, E=384,
+# top-k=6, one shared expert, clamp=10, bs in {8192, 12288, 16384}.
+@pytest.mark.api("functions.gmm_swiglu_quant", ops=["gmm_swiglu_quant", "gmm_swiglu_quant_down"])
+@pytest.mark.parametrize(
+    "rows,hidden,intermediate,limit,num_experts",
+    [
+        (8192 * 6, 5120, 2304, 10.0, 384),
+        (12288 * 6, 5120, 2304, 10.0, 384),
+        (16384 * 6, 5120, 2304, 10.0, 384),
+        (8192, 5120, 2304, 10.0, None),
+        (12288, 5120, 2304, 10.0, None),
+        (16384, 5120, 2304, 10.0, None),
+    ],
+)
+def test_gmm_swiglu_quant_down(
+    benchmark, perf_environment, rows, hidden, intermediate, limit, num_experts
+):
+    _, device, _, implementation = perf_environment
+
+    def factory():
+        x, x_scale = mxfp8_quantize(torch.randn(rows, hidden, device=device))
+        down_data, down_scales = mxfp8_quantize_weight(
+            torch.randn(intermediate, hidden, device=device) * 0.02)
+        if num_experts is None:
+            weight, weight_scale = mxfp8_quantize_weight(
+                torch.randn(hidden, 2 * intermediate, device=device) * 0.02)
+            weight = weight.view(1, hidden, 2 * intermediate)
+            weight_scale = weight_scale.view(1, 2 * intermediate, -1)
+            down_weight = down_data.view(1, intermediate, hidden)
+            down_weight_scale = down_scales.view(1, hidden, -1)
+            group_list = torch.tensor([rows], dtype=torch.int64, device=device)
+        else:
+            weight, weight_scale = mxfp8_quantize_weight(
+                torch.randn(hidden, 2 * intermediate, device=device) * 0.02)
+            weight = weight.repeat(num_experts, 1, 1)
+            weight_scale = weight_scale.repeat(num_experts, 1, 1)
+            down_weight = down_data.repeat(num_experts, 1, 1).view(
+                num_experts, intermediate, hidden)
+            down_weight_scale = down_scales.repeat(num_experts, 1, 1).view(
+                num_experts, hidden, -1)
+            if rows <= num_experts:
+                counts = [1] * rows + [0] * (num_experts - rows)
+            else:
+                counts = np.random.default_rng(2026).multinomial(
+                    rows, np.full(num_experts, 1.0 / num_experts)).tolist()
+            group_list = torch.tensor(
+                [sum(counts[: g + 1]) for g in range(num_experts)],
+                dtype=torch.int64, device=device)
+        inputs = (x, weight, weight_scale, x_scale, group_list, down_weight, down_weight_scale)
+        return lambda: functions.gmm_swiglu_quant(
+            *inputs[:5],
+            down_weight=inputs[5],
+            down_weight_scale=inputs[6],
+            swiglu_limit=limit,
+            implementation=implementation,
+        )
+
+    benchmark(
+        factory=factory,
+        op="gmm_swiglu_quant",
+        ops=("gmm_swiglu_quant", "gmm_swiglu_quant_down"),
+        shape=[rows, hidden, intermediate, num_experts or 1],
+        dtype="float8e4m3fn",
+        phase="forward",
+        swiglu_limit=limit,
+        fused_down_gmm=True,
+    )

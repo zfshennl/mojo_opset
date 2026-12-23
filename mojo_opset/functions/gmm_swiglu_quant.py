@@ -1,5 +1,7 @@
 """GmmSwigluQuant (grouped matmul + SwiGLU + MX quant, forward only) dispatched to one exact provider."""
 
+from typing import Optional
+
 import torch
 
 from ._dispatch import load_impl
@@ -44,6 +46,31 @@ def _check_gmm_swiglu_quant(x, weight, weight_scale, x_scale, group_list, swiglu
         raise ValueError("gmm_swiglu_quant swiglu_limit must be nonnegative.")
 
 
+def _check_gmm_swiglu_quant_down(
+    x, weight, weight_scale, x_scale, group_list, down_weight, down_weight_scale, swiglu_limit
+):
+    _check_gmm_swiglu_quant(x, weight, weight_scale, x_scale, group_list, swiglu_limit)
+    hidden_size = x.shape[-1]
+    e = weight.shape[0]
+    inter = weight.shape[2] // 2
+    i_blocks = (inter + 31) // 32
+    if down_weight.dtype is not torch.float8_e4m3fn or down_weight.dim() != 3 \
+            or tuple(down_weight.shape) != (e, inter, hidden_size):
+        raise ValueError(
+            f"gmm_swiglu_quant down_weight must be float8_e4m3fn [{e}, {inter}, {hidden_size}], "
+            f"got {list(down_weight.shape)} {down_weight.dtype}."
+        )
+    if down_weight_scale.dtype not in (torch.uint8, torch.int8) or down_weight_scale.dim() != 3 \
+            or tuple(down_weight_scale.shape) != (e, hidden_size, i_blocks):
+        raise ValueError(
+            f"gmm_swiglu_quant down_weight_scale must be uint8/int8 e8m0 of shape "
+            f"[{e}, {hidden_size}, {i_blocks}] (N-major), "
+            f"got {tuple(down_weight_scale.shape)} {down_weight_scale.dtype}."
+        )
+    if down_weight.device != x.device or down_weight_scale.device != x.device:
+        raise ValueError("gmm_swiglu_quant down weights must share x device.")
+
+
 def mxfp8_quantize(values: torch.Tensor):
     """Quantize ``[..., K]`` activations to MXFP8 (OCP scales): e4m3 data + e8m0 scales.
 
@@ -77,8 +104,11 @@ def gmm_swiglu_quant(
     group_list: torch.Tensor,
     *,
     swiglu_limit: float = 0.0,
+    down_weight: Optional[torch.Tensor] = None,
+    down_weight_scale: Optional[torch.Tensor] = None,
+    return_intermediate: bool = False,
     implementation: str | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor] | torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """MXFP8 grouped matmul + SwiGLU + output quantization, forward only.
 
     Follows ops-transformer ``grouped_matmul_swiglu_quant_v2`` (950PR MX
@@ -87,21 +117,47 @@ def gmm_swiglu_quant(
     glm-5.3-flash uses 10.0):
 
     ``C = (x . weight) with MXFP8 dequant fused into the dot;``
-    ``S = silu(clamp(C[:, :N/2], max=L)) * clamp(C[:, N/2:], +-L);``
+    ``S = silu(clamp(C[:, :I], max=L)) * clamp(C[:, I:], +-L);``
     ``(y, y_scale) = MX quant of S`` (32-element groups, e8m0 scales,
     OCP algorithm ``e = floor(log2 amax) - 8``, E4M3FN output).
 
     Inputs: ``x`` ``[M, K]`` float8_e4m3fn; ``weight`` ``[E, K, N]``
     float8_e4m3fn with the two SwiGLU halves along N (first half feeds the
-    sigmoid branch); ``x_scale`` ``[M, ceil(K/32)]`` and ``weight_scale``
-    ``[E, N, ceil(K/32)]`` (N-major) uint8/int8-carried e8m0 scales (one per
-    32 K elements); ``group_list`` int64 ``[E]`` per-group row cumsum with
-    ``last == M`` — rows ``[group_list[g-1], group_list[g])`` use
-    ``weight[g]`` (E=1 is the dense case).
+    sigmoid branch, ``I = N/2``); ``x_scale`` ``[M, ceil(K/32)]`` and
+    ``weight_scale`` ``[E, N, ceil(K/32)]`` (N-major) uint8/int8-carried
+    e8m0 scales (one per 32 K elements); ``group_list`` int64 ``[E]``
+    per-group row cumsum with ``last == M`` — rows
+    ``[group_list[g-1], group_list[g])`` use ``weight[g]`` (E=1 is dense).
 
-    Returns ``(y [M, N/2] float8_e4m3fn, y_scale [M, ceil((N/2)/32)]
-    uint8 e8m0)`` ready for the next quantized GEMM.
+    When ``down_weight`` and ``down_weight_scale`` are omitted, returns
+    ``(y [M, I] float8_e4m3fn, y_scale [M, ceil(I/32)] uint8 e8m0)`` ready
+    for the next quantized GEMM.
+
+    When ``down_weight [E, I, H]`` and its N-major ``down_weight_scale
+    [E, H, ceil(I/32)]`` are supplied, the downstream quantized grouped GMM
+    (down projection, ``K=I, N=H`` with H == K of ``x``) is fused into the same
+    launch and consumes ``(y, y_scale)`` without a second kernel launch.  The
+    default return is then ``out [M, H] bfloat16``.  ``return_intermediate``
+    additionally returns the quantized intermediate as
+    ``(out, y, y_scale)`` for diagnostics.
     """
-    _check_gmm_swiglu_quant(x, weight, weight_scale, x_scale, group_list, swiglu_limit)
-    forward, _ = load_impl("gmm_swiglu_quant", implementation)
-    return forward(x, weight, weight_scale, x_scale, group_list, float(swiglu_limit))
+    if (down_weight is None) != (down_weight_scale is None):
+        raise ValueError("gmm_swiglu_quant down_weight and down_weight_scale must be given together.")
+    if down_weight is None:
+        if return_intermediate:
+            raise ValueError("return_intermediate requires down_weight/down_weight_scale.")
+        _check_gmm_swiglu_quant(x, weight, weight_scale, x_scale, group_list, swiglu_limit)
+        forward, _ = load_impl("gmm_swiglu_quant", implementation)
+        return forward(x, weight, weight_scale, x_scale, group_list, float(swiglu_limit))
+
+    _check_gmm_swiglu_quant_down(
+        x, weight, weight_scale, x_scale, group_list, down_weight, down_weight_scale, swiglu_limit
+    )
+    forward, _ = load_impl("gmm_swiglu_quant_down", implementation)
+    out, y, y_scale = forward(
+        x, weight, weight_scale, x_scale, group_list,
+        down_weight, down_weight_scale, float(swiglu_limit),
+    )
+    if return_intermediate:
+        return out, y, y_scale
+    return out
