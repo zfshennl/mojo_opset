@@ -1,7 +1,6 @@
+import numpy as np
 import pytest
 import torch
-
-import numpy as np
 
 from mojo_opset import functions
 from mojo_opset.kernels.torch.gmm_swiglu_quant import mxfp8_quantize
@@ -10,6 +9,10 @@ from mojo_opset.kernels.torch.gmm_swiglu_quant import mxfp8_quantize_weight
 
 # glm-5.3 / glm-5.3-flash scenarios: dense MLP 12288 and shared experts 2048
 # are E=1; routed experts (top-k 8, E=256 / 288) take rows = tokens * top-k.
+# DeepSeek V4.1 scenarios come from
+# DeepEP experiments/megamoe/.../configs/deepseek_v4_1.json: hidden=5120,
+# intermediate=2304, E=384, top-k=6, one shared expert, clamp=10,
+# bs in {8192, 12288, 16384}; routed rows = bs * top-k, shared rows = bs.
 @pytest.mark.api("functions.gmm_swiglu_quant", ops=["gmm_swiglu_quant"])
 @pytest.mark.parametrize(
     "rows,hidden,intermediate,limit,num_experts",
@@ -22,6 +25,12 @@ from mojo_opset.kernels.torch.gmm_swiglu_quant import mxfp8_quantize_weight
         (32768, 4096, 2048, 10.0, 288),  # glm-5.3-flash routed prefill (full batch)
         (64, 6144, 2048, 0.0, None),  # glm-5.3 shared experts
         (512, 4096, 2048, 10.0, None),  # glm-5.3-flash shared experts prefill
+        (8192 * 6, 5120, 2304, 10.0, 384),  # deepseek-v4.1 routed: bs=8192 * top-6
+        (12288 * 6, 5120, 2304, 10.0, 384),  # deepseek-v4.1 routed: bs=12288 * top-6
+        (16384 * 6, 5120, 2304, 10.0, 384),  # deepseek-v4.1 routed: bs=16384 * top-6
+        (8192, 5120, 2304, 10.0, None),  # deepseek-v4.1 shared expert: bs=8192
+        (12288, 5120, 2304, 10.0, None),  # deepseek-v4.1 shared expert: bs=12288
+        (16384, 5120, 2304, 10.0, None),  # deepseek-v4.1 shared expert: bs=16384
     ],
 )
 def test_gmm_swiglu_quant(benchmark, perf_environment, rows, hidden, intermediate, limit, num_experts):

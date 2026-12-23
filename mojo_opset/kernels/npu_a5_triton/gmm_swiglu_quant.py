@@ -396,19 +396,29 @@ def gmm_swiglu_quant_fwd_impl(
     cores = get_num_cores("cube")
     avg_rows = max(rows // e, 1)
     if e > 1:
+        # K >= 6144 already wants BK=512 at BM<=128; widening to BM=256
+        # drops BK to 256 and loses more than the weight re-read saves.
+        group_bm_cap = _BM_CAP if k_pad < _BK512_MIN_K else _GROUP_BM_CAP
         if avg_rows <= _DECODE_ROWS:
             tile_rows = _DECODE_ROWS
         else:
-            tile_rows = triton.next_power_of_2(min(avg_rows, _GROUP_BM_CAP))
-        if tile_rows < _GROUP_BM_CAP and tile_rows < avg_rows + math.isqrt(avg_rows):
+            tile_rows = triton.next_power_of_2(min(avg_rows, group_bm_cap))
+        if tile_rows < group_bm_cap and tile_rows < avg_rows + math.isqrt(avg_rows):
             tile_rows *= 2
     else:
         tile_rows = rows
         # Widening dense tiles to 256 rows halves weight re-reads, but only
-        # when the N dimension alone keeps enough programs to fill the cores.
+        # when the N dimension / row count keeps enough programs for the cores.
         block_n_hint = max(min(triton.next_power_of_2(inter), 128), 32)
-        if rows > _GROUP_BM_CAP and triton.cdiv(inter, block_n_hint) < cores:
-            tile_rows = min(rows, _GROUP_BM_CAP)
+        num_n_hint = triton.cdiv(inter, block_n_hint)
+        if rows > _GROUP_BM_CAP:
+            dense_bm_cap = _GROUP_BM_CAP
+            if num_n_hint >= cores or (
+                k_pad < _BK512_MIN_K
+                and num_n_hint * triton.cdiv(rows, _BM_CAP) >= 4 * cores
+            ):
+                dense_bm_cap = _BM_CAP
+            tile_rows = min(rows, dense_bm_cap)
     block_m, block_n, block_k = _stage_tiles(tile_rows, inter, k_pad)
 
     y = x_2d.new_empty((rows, inter), dtype=torch.float8_e4m3fn)
@@ -421,7 +431,7 @@ def gmm_swiglu_quant_fwd_impl(
     m_blocks = group_blocks + (rows - group_blocks) // block_m
     chunk_m = _BAND_M if (
         num_pid_n >= cores
-        or num_pid_n * triton.cdiv(m_blocks, _BAND_M) >= 4 * cores
+        or num_pid_n * triton.cdiv(m_blocks, _BAND_M) >= 8 * cores
     ) else 1
     launch_options = {}
     # Dual FP32 accumulators at BM*BN > 128*128 need the full 256 KiB L0C.
