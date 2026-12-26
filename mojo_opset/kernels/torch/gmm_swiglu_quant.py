@@ -3,10 +3,22 @@
 import torch
 import torch.nn.functional as F
 
+from mojo_opset.kernels._gmm_w4a8 import infer_w4a8_layout
+from mojo_opset.kernels._gmm_w4a8 import normalize_gmm_scale
+from mojo_opset.kernels._gmm_w4a8 import normalize_w4a8_weight
+
 # E4M3FN: 3 mantissa bits, maximum finite value 448, emax = 8.
 _E4M3_EMAX = 8
 _E4M3_MAX = 448.0
 _MX_GROUP = 32
+_FP32_MAX = 3.4028234663852886e38
+_BF16_MIN_NORMAL = 2.0 ** -126
+# Packed E2M1 nibble -> exact FP32 value (code 8 is -0.0).
+_E2M1_LUT = torch.tensor(
+    [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+     -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
+    dtype=torch.float32,
+)
 
 
 def e8m0_to_scale(scale_bytes: torch.Tensor) -> torch.Tensor:
@@ -56,6 +68,138 @@ def mxfp8_quantize_weight(values: torch.Tensor):
     return data.t().contiguous(), scales.contiguous()
 
 
+def _unpack_e2m1_weight(weight_u8: torch.Tensor, layout: str) -> torch.Tensor:
+    """Unpack packed E2M1 nibbles to ``[N, K]`` FP32 values (low nibble first)."""
+    lut = _E2M1_LUT.to(device=weight_u8.device)
+    low = lut[(weight_u8 & 0x0F).to(torch.long)]
+    high = lut[(weight_u8 >> 4).to(torch.long)]
+    if layout == "nk":  # [N, K/2]
+        n, packed_k = weight_u8.shape
+        values = torch.stack((low, high), dim=-1).reshape(n, packed_k * 2)
+    elif layout == "kn":  # [K/2, N]
+        packed_k, n = weight_u8.shape
+        values = torch.stack((low, high), dim=1).reshape(packed_k * 2, n).t()
+    elif layout == "k_n":  # [K, N/2]
+        k, packed_n = weight_u8.shape
+        values = torch.stack((low, high), dim=-1).reshape(k, packed_n * 2).t()
+    elif layout == "nz":  # Weight4BitnZ [K/32, N/16, 16, 16]
+        k_blk, n_blk = weight_u8.shape[0], weight_u8.shape[1]
+        values = torch.stack((low, high), dim=-1).reshape(k_blk, n_blk, 16, 32)
+        values = values.permute(0, 3, 1, 2).reshape(k_blk * 32, n_blk * 16).t()
+    else:  # pragma: no cover - validated before dispatch
+        raise ValueError(f"unsupported W4A8 layout {layout!r}")
+    return values.to(torch.float32)
+
+
+def _mxfp8_quantize_urma(values: torch.Tensor):
+    """URMA ``MxQuant`` epilogue: BF16 view, exponent-scale, BF16 product, E4M3.
+
+    Mirrors ``mega_moe_common/epilogue/quant/mxfp8_quant.hpp``:
+      * group max comes from the BF16 exponent field (zero/subnormal BF16
+        exponent 0 produces scale code 0 and a zero reciprocal);
+      * e8m0 code = max(maxExpBits - 8, 0), nonfinite group -> 255;
+      * reciprocal is the exact BF16 power of two 2^(127 - code);
+      * the BF16 input is multiplied by the BF16 reciprocal, cast through
+        FP32, then RTNE/SAT cast to E4M3FN.
+    """
+    shape = values.shape
+    k = shape[-1]
+    blocks = -(-k // _MX_GROUP)
+    v = values.to(torch.bfloat16).to(torch.float32).reshape(-1, k)
+    pad = blocks * _MX_GROUP - k
+    if pad:
+        v = F.pad(v, (0, pad))
+    groups = v.reshape(-1, blocks, _MX_GROUP)
+    bad = (~torch.isfinite(groups)).any(dim=-1)
+    amax = groups.abs().amax(dim=-1)
+    # BF16 exponent field is zero for exact zero and for BF16 subnormals.
+    small = (amax < _BF16_MIN_NORMAL) & ~bad
+    safe_amax = torch.where(small | bad | ~torch.isfinite(amax), torch.ones_like(amax), amax)
+    exp_field = torch.floor(torch.log2(safe_amax)) + 127.0
+    scale_code = (exp_field - float(_E4M3_EMAX)).clamp(min=0.0)
+    scale_code = torch.where(small, torch.zeros_like(scale_code), scale_code)
+    scale_code = torch.where(bad, torch.full_like(scale_code, 255.0), scale_code)
+    reciprocal = torch.where(small, torch.zeros_like(scale_code), torch.exp2(127.0 - scale_code))
+    reciprocal = torch.where(bad, torch.full_like(reciprocal, float("nan")), reciprocal)
+    # BF16 multiply (reciprocal is an exact BF16 power of two for finite
+    # groups); round the product to BF16 before the FP8 RTNE/SAT cast.
+    reciprocal_bf16 = reciprocal.to(torch.bfloat16)
+    scaled = (groups * reciprocal_bf16.to(torch.float32)[..., None]).to(torch.bfloat16).to(torch.float32)
+    q = scaled.clamp(-_E4M3_MAX, _E4M3_MAX).to(torch.float8_e4m3fn)
+    if bad.any():
+        q_u8 = q.view(torch.uint8).clone()
+        q_u8[bad] = 0x7F
+        q = q_u8.view(torch.float8_e4m3fn)
+    data = q.reshape(-1, blocks * _MX_GROUP)[:, :k].reshape(shape)
+    scales = scale_code.to(torch.uint8).reshape(*shape[:-1], blocks)
+    return data, scales
+
+
+def _w4a8_gmm_swiglu_quant_fwd(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    x_scale: torch.Tensor,
+    group_list: torch.Tensor,
+    swiglu_limit: float,
+    weight_layout: str,
+):
+    k = x.shape[-1]
+    rows = x.numel() // k if k else 0
+    e = weight.shape[0]
+    k_blocks = k // 32
+    if weight_scale.dim() not in (3, 4) or weight_scale.shape[0] != e:
+        raise ValueError(
+            f"gmm_swiglu_quant weight_scale must be [E, N, K/32] or [E, N, K/64, 2], "
+            f"got {tuple(weight_scale.shape)}."
+        )
+    # Weight scale is N-major: [E, N, K/32] after pair flattening.
+    n = weight_scale.shape[1]
+    ws_u8, _ = normalize_gmm_scale(weight_scale, prefix=(e, n), k_blocks=k_blocks, name="weight_scale")
+    layout, _ = infer_w4a8_layout(weight, e=e, n=n, k=k, requested=weight_layout)
+    weight_u8 = normalize_w4a8_weight(weight, layout=layout)
+    xs_u8, _ = normalize_gmm_scale(x_scale, prefix=(rows,), k_blocks=k_blocks, name="x_scale")
+    inter = n // 2
+    out_blocks = -(-inter // _MX_GROUP)
+    if rows == 0:
+        return (
+            x.new_empty((0, inter), dtype=torch.float8_e4m3fn),
+            x.new_zeros((0, out_blocks), dtype=torch.uint8),
+        )
+
+    ends = group_list.cpu().tolist()
+    x2 = x.reshape(rows, k).to(torch.float32)
+    xs = e8m0_to_scale(xs_u8).repeat_interleave(_MX_GROUP, dim=1)[:, :k]
+    x_deq = x2 * xs
+    ws_all = e8m0_to_scale(ws_u8)
+    y_out = x.new_zeros((rows, inter), dtype=torch.uint8).view(torch.float8_e4m3fn)
+    ys_out = x.new_zeros((rows, out_blocks), dtype=torch.uint8)
+
+    limit = float(swiglu_limit) if swiglu_limit > 0 else _FP32_MAX
+    start = 0
+    for g in range(e):
+        end = int(ends[g])
+        if end > start:
+            w_g = _unpack_e2m1_weight(weight_u8[g], layout)  # [N, K]
+            ws_g = ws_all[g].repeat_interleave(_MX_GROUP, dim=1)[:, :k]  # [N, K]
+            w_deq = w_g * ws_g  # [N, K]
+            # URMA GMM1 Fixpipe writes BF16 (PER_TENSOR *64 restoration) before
+            # the AIV SwiGLU + MX quant epilogue.
+            c = (x_deq[start:end] @ w_deq.t()).to(torch.bfloat16).to(torch.float32)
+            gate, lin = c[:, :inter], c[:, inter:]
+            gate = gate.clamp(max=limit)
+            lin = lin.clamp(min=-limit, max=limit)
+            # URMA UrmaActivation has SeparateSwiGluSigmoid=true:
+            # sigmoid = 1 / (1 + exp(-gate)); silu = gate * sigmoid; out = silu * up.
+            sigmoid = 1.0 / (1.0 + torch.exp(-gate))
+            s = (gate * sigmoid) * lin
+            y_g, ys_g = _mxfp8_quantize_urma(s)
+            y_out[start:end].copy_(y_g)
+            ys_out[start:end].copy_(ys_g)
+        start = end
+    return y_out, ys_out
+
+
 def gmm_swiglu_quant_fwd(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -63,14 +207,23 @@ def gmm_swiglu_quant_fwd(
     x_scale: torch.Tensor,
     group_list: torch.Tensor,
     swiglu_limit: float = 0.0,
+    weight_layout: str = "auto",
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """MXFP8 grouped matmul + SwiGLU + MX quant with FP32 math.
+    """Grouped matmul + SwiGLU + MX quant with FP32 math.
 
+    The FP8 path follows ops-transformer ``grouped_matmul_swiglu_quant_v2``:
     C = (x * x_scale) @ (w_g * w_scale_g) with the per-32-K scales expanded
     before the reduction; S = silu(clamp(C[:, :I], max=L)) *
     clamp(C[:, I:], +-L); (y, y_scale) = MXFP8 quant of S. Rows
     [group_list[g-1], group_list[g]) of x use weight[g].
+
+    Packed E2M1/uint8 weights select the W4A8 path whose GMM1 BF16 rounding,
+    clamp and SwiGLU/MX quant follow ``mega_moe_urma``.
     """
+    if weight.dtype in (torch.uint8, torch.int8):
+        return _w4a8_gmm_swiglu_quant_fwd(
+            x, weight, weight_scale, x_scale, group_list, float(swiglu_limit), weight_layout
+        )
     k = x.shape[-1]
     rows = x.numel() // k
     e = weight.shape[0]

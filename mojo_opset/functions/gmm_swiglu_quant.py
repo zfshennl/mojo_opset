@@ -2,37 +2,70 @@
 
 import torch
 
+from mojo_opset.kernels._gmm_w4a8 import infer_w4a8_layout
+from mojo_opset.kernels._gmm_w4a8 import normalize_gmm_scale
+
 from ._dispatch import load_impl
 
 
-def _check_gmm_swiglu_quant(x, weight, weight_scale, x_scale, group_list, swiglu_limit):
-    if x.dtype is not torch.float8_e4m3fn or weight.dtype is not torch.float8_e4m3fn:
-        raise ValueError("gmm_swiglu_quant supports float8_e4m3fn x/weight only.")
+def _check_gmm_swiglu_quant(
+    x, weight, weight_scale, x_scale, group_list, swiglu_limit, weight_layout="auto"
+):
+    if x.dtype is not torch.float8_e4m3fn:
+        raise ValueError("gmm_swiglu_quant supports float8_e4m3fn x only.")
     if x.dim() < 1:
         raise ValueError("gmm_swiglu_quant input must have at least one dimension.")
     hidden_size = x.shape[-1]
     rows = x.numel() // hidden_size if hidden_size else 0
-    e = weight.shape[0] if weight.dim() == 3 else 0
-    if weight.dim() != 3 or weight.shape[1] != hidden_size or e < 1:
+    if weight.dtype is torch.float8_e4m3fn:
+        e = weight.shape[0] if weight.dim() == 3 else 0
+        if weight.dim() != 3 or weight.shape[1] != hidden_size or e < 1:
+            raise ValueError(
+                f"gmm_swiglu_quant weight must be [E, K, N]=[E>=1, {hidden_size}, N], "
+                f"got {list(weight.shape)}."
+            )
+        n = weight.shape[2]
+        if n % 2:
+            raise ValueError("gmm_swiglu_quant weight N must be even (two SwiGLU halves).")
+        k_blocks = (hidden_size + 31) // 32
+        if weight_scale.dtype not in (torch.uint8, torch.int8) or weight_scale.dim() != 3 \
+                or weight_scale.shape != (e, n, k_blocks):
+            raise ValueError(
+                f"gmm_swiglu_quant weight_scale must be uint8/int8 e8m0 of shape [{e}, {n}, {k_blocks}] (N-major), "
+                f"got {tuple(weight_scale.shape)} {weight_scale.dtype}."
+            )
+        if x_scale.dtype not in (torch.uint8, torch.int8) or x_scale.dim() != 2 \
+                or x_scale.shape != (rows, k_blocks):
+            raise ValueError(
+                f"gmm_swiglu_quant x_scale must be uint8/int8 e8m0 of shape [{rows}, {k_blocks}], "
+                f"got {tuple(x_scale.shape)} {x_scale.dtype}."
+            )
+    elif weight.dtype in (torch.uint8, torch.int8):
+        # W4A8: packed E2M1 weight + E8M0 scales, matching URMA GMM1.
+        if hidden_size % 64:
+            raise ValueError(
+                f"gmm_swiglu_quant W4A8 requires K divisible by 64, got K={hidden_size}."
+            )
+        if weight.dim() not in (3, 5) or weight.shape[0] < 1:
+            raise ValueError(
+                f"gmm_swiglu_quant W4A8 weight must be 3D packed or 5D Weight4BitnZ with E>=1, "
+                f"got {tuple(weight.shape)}."
+            )
+        e = weight.shape[0]
+        k_blocks = hidden_size // 32
+        if weight_scale.dim() not in (3, 4) or weight_scale.shape[0] != e:
+            raise ValueError(
+                f"gmm_swiglu_quant weight_scale must be [E, N, K/32] or [E, N, K/64, 2] "
+                f"with E={e}, got {tuple(weight_scale.shape)}."
+            )
+        n = weight_scale.shape[1]
+        normalize_gmm_scale(weight_scale, prefix=(e, n), k_blocks=k_blocks, name="weight_scale")
+        normalize_gmm_scale(x_scale, prefix=(rows,), k_blocks=k_blocks, name="x_scale")
+        infer_w4a8_layout(weight, e=e, n=n, k=hidden_size, requested=weight_layout)
+    else:
         raise ValueError(
-            f"gmm_swiglu_quant weight must be [E, K, N]=[E>=1, {hidden_size}, N], "
-            f"got {list(weight.shape)}."
-        )
-    n = weight.shape[2]
-    if n % 2:
-        raise ValueError("gmm_swiglu_quant weight N must be even (two SwiGLU halves).")
-    k_blocks = (hidden_size + 31) // 32
-    if weight_scale.dtype not in (torch.uint8, torch.int8) or weight_scale.dim() != 3 \
-            or weight_scale.shape != (e, n, k_blocks):
-        raise ValueError(
-            f"gmm_swiglu_quant weight_scale must be uint8/int8 e8m0 of shape [{e}, {n}, {k_blocks}] (N-major), "
-            f"got {tuple(weight_scale.shape)} {weight_scale.dtype}."
-        )
-    if x_scale.dtype not in (torch.uint8, torch.int8) or x_scale.dim() != 2 \
-            or x_scale.shape != (rows, k_blocks):
-        raise ValueError(
-            f"gmm_swiglu_quant x_scale must be uint8/int8 e8m0 of shape [{rows}, {k_blocks}], "
-            f"got {tuple(x_scale.shape)} {x_scale.dtype}."
+            "gmm_swiglu_quant supports float8_e4m3fn x and float8_e4m3fn or "
+            "packed uint8/int8 E2M1 weight."
         )
     if group_list.dtype != torch.int64 or group_list.numel() != e:
         raise ValueError(
@@ -78,30 +111,41 @@ def gmm_swiglu_quant(
     *,
     swiglu_limit: float = 0.0,
     implementation: str | None = None,
+    weight_layout: str = "auto",
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """MXFP8 grouped matmul + SwiGLU + output quantization, forward only.
+    """Grouped matmul + SwiGLU + output quantization, forward only.
 
-    Follows ops-transformer ``grouped_matmul_swiglu_quant_v2`` (950PR MX
-    path) with the ``swiglu_limit`` clamp kept from the glm-5.3 lineage
-    (``GlmMoeDsaMLP`` / ``Glm5NextTextMLP``; ``swiglu_limit=0`` disables it,
-    glm-5.3-flash uses 10.0):
+    Supports two weight regimes under the same public function:
 
-    ``C = (x . weight) with MXFP8 dequant fused into the dot;``
-    ``S = silu(clamp(C[:, :N/2], max=L)) * clamp(C[:, N/2:], +-L);``
-    ``(y, y_scale) = MX quant of S`` (32-element groups, e8m0 scales,
-    OCP algorithm ``e = floor(log2 amax) - 8``, E4M3FN output).
+    * **MXFP8 / W8A8** (ops-transformer ``grouped_matmul_swiglu_quant_v2``):
+      ``weight`` ``[E, K, N]`` float8_e4m3fn, ``weight_scale``
+      ``[E, N, ceil(K/32)]``.
+    * **W4A8** (``mega_moe_urma`` A8W4 GMM1 semantics): ``weight`` is packed
+      E2M1 in uint8/int8, low nibble first.  The default URMA/DeepEP raw
+      layout is ``weight`` ``[E, N, K/2]`` with ``weight_scale``
+      ``[E, N, K/32]`` or ``[E, N, K/64, 2]``; K-major packed variants
+      ``[E, K/2, N]`` and ``[E, K, N/2]`` are also accepted (use
+      ``weight_layout="nk"|"kn"|"k_n"`` to disambiguate).  CATLASS
+      ``Weight4BitnZ`` byte storage is accepted as
+      ``weight`` ``[E, K/32, N/16, 16, 16]`` with ``weight_layout="nz"``
+      (auto-detected for 5D weights; requires N divisible by 32).  URMA
+      GMM1's Fixpipe BF16 rounding (``PER_TENSOR *64``), clamp (``None ->
+      FLT_MAX``; ``swiglu_limit=0`` here maps to that), separate-sigmoid
+      SwiGLU, BF16-exponent MX scale, and BF16 multiply before E4M3 quant are
+      reproduced exactly.
 
-    Inputs: ``x`` ``[M, K]`` float8_e4m3fn; ``weight`` ``[E, K, N]``
-    float8_e4m3fn with the two SwiGLU halves along N (first half feeds the
-    sigmoid branch); ``x_scale`` ``[M, ceil(K/32)]`` and ``weight_scale``
-    ``[E, N, ceil(K/32)]`` (N-major) uint8/int8-carried e8m0 scales (one per
-    32 K elements); ``group_list`` int64 ``[E]`` per-group row cumsum with
-    ``last == M`` — rows ``[group_list[g-1], group_list[g])`` use
-    ``weight[g]`` (E=1 is the dense case).
-
-    Returns ``(y [M, N/2] float8_e4m3fn, y_scale [M, ceil((N/2)/32)]
-    uint8 e8m0)`` ready for the next quantized GEMM.
+    Common contract: ``x`` ``[M, K]`` float8_e4m3fn; ``x_scale``
+    ``[M, K/32]`` (W4A8 also accepts ``[M, K/64, 2]``) e8m0 bytes;
+    ``group_list`` int64 ``[E]`` per-group row cumsum (``last == M``); rows
+    ``[group_list[g-1], group_list[g])`` use expert ``g`` (E=1 is dense).  N is
+    the fused gate/up width (first half is the sigmoid branch, second half the
+    linear branch), and the function returns ``(y [M, N/2] float8_e4m3fn,
+    y_scale [M, ceil((N/2)/32)] uint8 e8m0)``.
     """
-    _check_gmm_swiglu_quant(x, weight, weight_scale, x_scale, group_list, swiglu_limit)
+    _check_gmm_swiglu_quant(
+        x, weight, weight_scale, x_scale, group_list, swiglu_limit, weight_layout
+    )
     forward, _ = load_impl("gmm_swiglu_quant", implementation)
-    return forward(x, weight, weight_scale, x_scale, group_list, float(swiglu_limit))
+    return forward(
+        x, weight, weight_scale, x_scale, group_list, float(swiglu_limit), weight_layout
+    )
